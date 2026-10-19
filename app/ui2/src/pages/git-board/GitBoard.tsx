@@ -46,6 +46,29 @@ function setTag(next: Set<string>) {
   saveFilterSet(TAG_KEY, next);
 }
 
+function matchesSearch(r: Repo, f: string): boolean {
+  return (
+    r.name.toLowerCase().includes(f) ||
+    (r.remote || "").toLowerCase().includes(f) ||
+    (r.tags || []).some((t) => t.toLowerCase().includes(f))
+  );
+}
+
+/**
+ * Widen whichever filters would hide `r`, so a repo the user just added or
+ * cloned shows up instead of silently landing behind an account/tag/search
+ * filter (it then looks missing, yet re-adding says "Already added").
+ */
+function revealRepo(r: Repo) {
+  if (!matchesSearch(r, search.value.toLowerCase())) search.value = "";
+  const acc = acctFilter.value;
+  const a = repoAccount(r);
+  // A repo with no recognizable account can only be shown by "All accounts".
+  if (acc.size && !(a && acc.has(a.key))) setAcct(a ? new Set([...acc, a.key]) : new Set());
+  const tags = tagFilter.value;
+  if (tags.size && !(r.tags || []).some((t) => tags.has(t))) setTag(new Set());
+}
+
 export function GitBoard() {
   const list = useComputed(() => {
     const f = search.value.toLowerCase();
@@ -53,10 +76,7 @@ export function GitBoard() {
     const tags = tagFilter.value;
     return repos.value.filter((r) => {
       const rTags = r.tags || [];
-      const matchText =
-        r.name.toLowerCase().includes(f) ||
-        (r.remote || "").toLowerCase().includes(f) ||
-        rTags.some((t) => t.toLowerCase().includes(f));
+      const matchText = matchesSearch(r, f);
       const matchTag = tags.size === 0 || rTags.some((t) => tags.has(t));
       const a = repoAccount(r);
       const matchAcct = acc.size === 0 || (a != null && acc.has(a.key));
@@ -427,12 +447,15 @@ function AddExistingButton() {
       if (repo) {
         const exists = repos.value.some((x) => x.id === repo!.id);
         upsertRepo(repo);
+        revealRepo(repo);
         if (exists) await modal.alert({ title: "Already added", message: `"${repo.name}" is already in your list.` });
       } else {
         const before = new Set(repos.value.map((x) => x.id));
         const all = await ipc.scanRepos([dir]);
         if (Array.isArray(all)) repos.value = all;
-        const added = repos.value.filter((x) => !before.has(x.id)).length;
+        const newRepos = repos.value.filter((x) => !before.has(x.id));
+        newRepos.forEach(revealRepo);
+        const added = newRepos.length;
         await modal.alert(
           added > 0
             ? { title: "Repositories added", message: `Added ${added} ${added === 1 ? "repository" : "repositories"} from that folder.` }
@@ -475,7 +498,10 @@ function CloneButton() {
     setBusy(true);
     try {
       const repo = await ipc.cloneRepo(url, dir);
-      if (repo) upsertRepo(repo);
+      if (repo) {
+        upsertRepo(repo);
+        revealRepo(repo);
+      }
     } catch (e) {
       await modal.alert({ title: "Clone failed", message: String(e) });
     } finally {

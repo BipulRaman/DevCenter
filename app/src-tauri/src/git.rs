@@ -111,10 +111,7 @@ pub fn repo_info(path: &Path, watched: bool, tags: Vec<String>) -> AppResult<Rep
 
     let (ahead, behind) = ahead_behind(&repo).unwrap_or((0, 0));
 
-    let remote_url = repo
-        .find_remote("origin")
-        .ok()
-        .and_then(|r| r.url().map(|s| s.to_string()));
+    let remote_url = remote_url_of(&repo, "origin");
     let remote = remote_url.as_deref().map(clean_remote).unwrap_or_default();
     let provider = detect_provider(remote_url.as_deref().unwrap_or("")).to_string();
 
@@ -143,14 +140,47 @@ pub fn repo_info(path: &Path, watched: bool, tags: Vec<String>) -> AppResult<Rep
     })
 }
 
+/// URL of remote `name`. libgit2 refuses to load a remote whose config it can't
+/// parse — notably negative fetch refspecs such as `^refs/heads/Users/*`, which
+/// git itself supports — so fall back to the raw `remote.<name>.url` setting
+/// instead of treating the repository as having no remote.
+fn remote_url_of(repo: &Repository, name: &str) -> Option<String> {
+    match repo.find_remote(name) {
+        Ok(remote) => remote.url().map(str::to_string),
+        Err(_) => repo.config().ok()?.get_string(&format!("remote.{name}.url")).ok(),
+    }
+}
+
+/// Full ref name of the upstream of `branch` (a full `refs/heads/…` name), e.g.
+/// `refs/remotes/origin/main`; `None` when it has none. libgit2 can't resolve an
+/// upstream on a remote it can't load (see `remote_url_of`), so ask git then.
+fn upstream_of(repo: &Repository, branch: &str) -> Option<String> {
+    match repo.branch_upstream_name(branch) {
+        Ok(name) => name.as_str().map(str::to_string),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+        Err(_) => {
+            let short = branch.strip_prefix("refs/heads/")?;
+            let dir = repo.workdir().unwrap_or_else(|| repo.path());
+            let out = git_cmd()
+                .arg("-C")
+                .arg(dir)
+                .args(["rev-parse", "--symbolic-full-name", &format!("{short}@{{upstream}}")])
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (out.status.success() && !name.is_empty()).then_some(name)
+        }
+    }
+}
+
 fn ahead_behind(repo: &Repository) -> Option<(u32, u32)> {
     let head = repo.head().ok()?;
     if !head.is_branch() {
         return None;
     }
     let local = head.target()?;
-    let upstream_name = repo.branch_upstream_name(head.name()?).ok()?;
-    let upstream_name = upstream_name.as_str()?.to_string();
+    let upstream_name = upstream_of(repo, head.name()?)?;
     let upstream = repo.find_reference(&upstream_name).ok()?;
     let upstream_oid = upstream.target()?;
     let (a, b) = repo.graph_ahead_behind(local, upstream_oid).ok()?;
@@ -594,10 +624,7 @@ pub fn push(path: &Path) -> AppResult<()> {
         return Err(AppError::msg("Not on a branch — cannot push a detached HEAD."));
     }
     let branch = head.shorthand().unwrap_or("HEAD").to_string();
-    let has_upstream = head
-        .name()
-        .and_then(|n| repo.branch_upstream_name(n).ok())
-        .is_some();
+    let has_upstream = head.name().and_then(|n| upstream_of(&repo, n)).is_some();
 
     let mut cmd = git_cmd();
     cmd.arg("-C").arg(path).arg("push");
@@ -1647,7 +1674,7 @@ pub fn working_changes(path: &Path) -> AppResult<ChangeSet> {
         .head()
         .ok()
         .and_then(|h| h.name().map(|n| n.to_string()))
-        .and_then(|n| repo.branch_upstream_name(&n).ok())
+        .and_then(|n| upstream_of(&repo, &n))
         .is_some();
     let (ahead, behind) = ahead_behind(&repo).unwrap_or((0, 0));
 
@@ -2202,8 +2229,7 @@ fn unpushed_oids(repo: &Repository, limit: usize) -> HashSet<Oid> {
         .ok()
         .filter(|h| h.is_branch())
         .and_then(|h| h.name().map(|n| n.to_string()))
-        .and_then(|n| repo.branch_upstream_name(&n).ok())
-        .and_then(|u| u.as_str().map(|s| s.to_string()))
+        .and_then(|n| upstream_of(repo, &n))
         .and_then(|u| repo.find_reference(&u).ok())
         .and_then(|r| r.target());
     let mut walk = match repo.revwalk() {
@@ -2393,10 +2419,8 @@ pub fn pr_file_diff(path: &Path, base: &str, head: &str, file: &str, context: u3
 /// stripped of scheme/credentials — it's meant for copying/re-pasting as-is).
 pub fn remote_url(path: &Path) -> AppResult<String> {
     let repo = Repository::open(path)?;
-    let remote = repo
-        .find_remote("origin")
-        .map_err(|_| AppError::msg("This repository has no \"origin\" remote."))?;
-    Ok(remote.url().unwrap_or_default().to_string())
+    remote_url_of(&repo, "origin")
+        .ok_or_else(|| AppError::msg("This repository has no \"origin\" remote."))
 }
 
 /// Point `origin` at a new URL, creating the remote if it doesn't exist yet.
@@ -2406,7 +2430,9 @@ pub fn set_remote_url(path: &Path, url: &str) -> AppResult<()> {
         return Err(AppError::msg("Enter a remote URL."));
     }
     let repo = Repository::open(path)?;
-    if repo.find_remote("origin").is_ok() {
+    // Check by name: `find_remote` also fails for remotes libgit2 can't load
+    // (see `remote_url_of`), and re-creating one of those would be refused.
+    if repo.remotes()?.iter().flatten().any(|name| name == "origin") {
         repo.remote_set_url("origin", url)?;
     } else {
         repo.remote("origin", url)?;
@@ -2419,12 +2445,10 @@ pub fn list_remotes(path: &Path) -> AppResult<Vec<RemoteInfo>> {
     let repo = Repository::open(path)?;
     let mut out = Vec::new();
     for name in repo.remotes()?.iter().flatten() {
-        if let Ok(remote) = repo.find_remote(name) {
-            out.push(RemoteInfo {
-                name: name.to_string(),
-                url: remote.url().unwrap_or_default().to_string(),
-            });
-        }
+        out.push(RemoteInfo {
+            name: name.to_string(),
+            url: remote_url_of(&repo, name).unwrap_or_default(),
+        });
     }
     Ok(out)
 }
@@ -2695,19 +2719,22 @@ mod tests {
         }
     }
 
-    /// Keep the developer's own git config (signing, hooks, `pull.rebase`,
-    /// `safe.bareRepository`, …) out of the tests.
+    /// Keep the developer's own git config (signing, hooks, `pull.rebase`, …)
+    /// out of the tests, without leaving a config file behind.
     fn isolate_git_config() {
         static ONCE: OnceLock<()> = OnceLock::new();
         ONCE.get_or_init(|| {
-            let global = std::env::temp_dir().join(format!("dgc-test-gitconfig-{}", std::process::id()));
-            std::fs::write(
-                &global,
-                "[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n",
-            )
-            .unwrap();
-            std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+            let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            std::env::set_var("GIT_CONFIG_GLOBAL", null_device);
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            for (key, value) in [
+                ("GIT_AUTHOR_NAME", "Test"),
+                ("GIT_AUTHOR_EMAIL", "test@example.com"),
+                ("GIT_COMMITTER_NAME", "Test"),
+                ("GIT_COMMITTER_EMAIL", "test@example.com"),
+            ] {
+                std::env::set_var(key, value);
+            }
         });
     }
 
@@ -2764,6 +2791,34 @@ mod tests {
         assert!(!is_remote_ref_lock_contention(
             "error: cannot lock ref 'refs/heads/main': File exists"
         ));
+    }
+
+    #[test]
+    fn remotes_with_negative_refspecs_still_resolve() {
+        let sb = Sandbox::new("neg-refspec");
+        let (seed, local) = (sb.join("seed"), sb.join("local"));
+        let bare = sb.join("remote.git").to_string_lossy().to_string();
+        git(&sb.0, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(&sb.0, &["init", "-q", "-b", "main", "seed"]);
+        git(&seed, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&seed, &["push", "-q", &bare, "main"]);
+        git(&sb.0, &["clone", "-q", "remote.git", "local"]);
+        git(&local, &["commit", "-q", "--allow-empty", "-m", "unpushed"]);
+        // Valid for git, but libgit2 1.8 refuses to load the remote at all.
+        git(&local, &["config", "--add", "remote.origin.fetch", "^refs/heads/Users/*"]);
+        let origin = git(&local, &["config", "remote.origin.url"]);
+
+        let info = repo_info(&local, false, Vec::new()).unwrap();
+        assert_eq!((info.ahead, info.behind), (1, 0));
+        assert!(working_changes(&local).unwrap().has_upstream);
+        assert_eq!(remote_url(&local).unwrap(), origin);
+        let remotes = list_remotes(&local).unwrap();
+        assert_eq!((remotes.len(), remotes[0].url.as_str()), (1, origin.as_str()));
+
+        set_remote_url(&local, "https://microsoftit.visualstudio.com/OneITVSO/_git/Sample").unwrap();
+        let info = repo_info(&local, false, Vec::new()).unwrap();
+        assert_eq!(info.provider, "azure");
+        assert_eq!(info.remote, "microsoftit.visualstudio.com/OneITVSO/_git/Sample");
     }
 
     #[test]
