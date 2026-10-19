@@ -173,13 +173,14 @@ function RepoRow({ repo: r }: { repo: Repo }) {
     }
   };
 
+  // git_push / git_pull refresh this card themselves (they emit `repos_updated`).
+  // Don't follow them with a fetch: it's a redundant network round trip, and
+  // its failure would be reported as a failed push/pull that actually worked.
   const doPush = async () => {
     if (!ipc.hasBackend || busy.value) return;
     busy.value = true;
     try {
       await ipc.gitPush(r.id);
-      const updated = await ipc.fetchRepo(r.id);
-      if (updated) upsertRepo(updated);
     } catch (e) {
       await modal.alert({ title: "Push failed", message: String(e) });
     } finally {
@@ -193,8 +194,6 @@ function RepoRow({ repo: r }: { repo: Repo }) {
     try {
       const cs = await ipc.gitPull(r.id, false);
       const conflicted = cs && Array.isArray(cs.files) && cs.files.some((f) => f.status === "conflicted");
-      const updated = await ipc.fetchRepo(r.id).catch(() => null);
-      if (updated) upsertRepo(updated);
       if (conflicted) openInChanges();
     } catch (e) {
       await modal.alert({ title: "Pull failed", message: String(e) });

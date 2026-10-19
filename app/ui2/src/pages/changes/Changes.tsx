@@ -678,10 +678,13 @@ function CommitBox({ stagedCount, unstagedCount }: { stagedCount: number; unstag
       } else if (kind === "push") await doPush();
       else if (kind === "pull") await doPull();
       else {
-        await doPull();
+        // A branch with no upstream has nothing to pull yet: Sync just publishes it.
+        if (changeSet.value?.hasUpstream !== false) await doPull();
         await doPush();
       }
     } catch (e) {
+      // A failed pull may still have fetched, changing ahead/behind.
+      void loadChanges(repoId);
       await modal.alert({ title: "Git action failed", message: String(e) });
     } finally {
       busy.value = false;
@@ -1348,6 +1351,8 @@ async function runGitAction(label: string, fn: () => Promise<unknown>): Promise<
     const info = await ipc.gitConflicts(repoId).catch(() => null);
     if (info && info.kind !== "none" && info.files.length) openConflict(repoId);
   } catch (e) {
+    // A failed pull/fetch may still have fetched, changing ahead/behind.
+    void loadChanges(repoId);
     await modal.alert({ title: `${label} failed`, message: String(e) });
   } finally {
     gitBusy.value = false;

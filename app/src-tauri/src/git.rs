@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use git2::{Delta, DiffOptions, Oid, Patch, Repository, Sort, StatusEntry, StatusOptions};
 
@@ -335,21 +335,254 @@ pub fn default_scan_roots() -> Vec<PathBuf> {
 
 // ---------- Network operations (system git) ----------
 
+/// Extra attempts after a transient ref-lock collision with another Git process
+/// (e.g. an editor's background fetch). Each attempt is a full network round
+/// trip, so keep this small.
+const REF_LOCK_RETRIES: u32 = 2;
+
+/// Run a git command that fetches from a remote (`fetch`, `pull`), retrying once
+/// a failure a second attempt can fix has been dealt with: a prune that tripped
+/// over refs differing only in case (see `prune_case_variant_refs`), or a ref
+/// lock briefly held by another Git process. Never retries once the command has
+/// left a merge/rebase in progress (a conflicted pull).
+fn run_fetching_git(path: &Path, args: &[&str]) -> AppResult<std::process::Output> {
+    let was_in_progress = merge_or_rebase_in_progress(path);
+    let mut pruned_case_variants = false;
+    let mut lock_retries = 0;
+    loop {
+        let output = git_cmd().arg("-C").arg(path).args(args).output()?;
+        if output.status.success() || (!was_in_progress && merge_or_rebase_in_progress(path)) {
+            return Ok(output);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !pruned_case_variants && prune_case_variant_refs(path, &stderr) {
+            pruned_case_variants = true;
+        } else if lock_retries < REF_LOCK_RETRIES && is_remote_ref_lock_contention(&stderr) {
+            lock_retries += 1;
+            std::thread::sleep(Duration::from_millis(500 * u64::from(lock_retries)));
+        } else {
+            return Ok(output);
+        }
+    }
+}
+
+/// `run_fetching_git`, mapping a failure to git's error output.
+fn run_fetching(path: &Path, args: &[&str]) -> AppResult<()> {
+    let output = run_fetching_git(path, args)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(AppError::msg(if err.is_empty() {
+        format!("git {} failed", args.join(" "))
+    } else {
+        err
+    }))
+}
+
+/// Whether a merge or rebase is in progress — what a pull that stopped on
+/// conflicts leaves behind. Read from the repository rather than git's output,
+/// which is localized.
+fn merge_or_rebase_in_progress(path: &Path) -> bool {
+    use git2::RepositoryState as S;
+    Repository::open(path).is_ok_and(|repo| {
+        matches!(
+            repo.state(),
+            S::Merge | S::Rebase | S::RebaseInteractive | S::RebaseMerge | S::ApplyMailboxOrRebase
+        )
+    })
+}
+
+/// Since Git 2.44, `fetch --prune` deletes every stale remote-tracking ref in a
+/// single ref transaction. On a case-insensitive file system, refs whose names
+/// differ only in case (common on Azure DevOps: `Users/me/x` next to
+/// `users/me/x`) share one lock file, so when two of them are stale the
+/// transaction locks itself out ("cannot lock ref … File exists") and every
+/// fetch and pull fails the same way, however often it's retried.
+///
+/// When git's error names such a ref, prune its remote here instead, never
+/// deleting two case variants in one transaction, so a retry has nothing left
+/// to trip over. Staleness is decided against `git ls-remote` with the remote's
+/// fetch refspecs, as git's own prune does, so live refs are never removed.
+/// Returns whether anything was pruned.
+fn prune_case_variant_refs(path: &Path, git_stderr: &str) -> bool {
+    let Ok(repo) = Repository::open(path) else {
+        return false;
+    };
+    if !repo.config().and_then(|c| c.get_bool("core.ignorecase")).unwrap_or(false) {
+        return false;
+    }
+    let tracking = remote_tracking_refs(path);
+    // Ref names are never translated, so this works whatever git's UI language.
+    let implicated: Vec<&str> = case_variant_groups(&tracking)
+        .into_iter()
+        .flatten()
+        .filter(|name| git_stderr.contains(name))
+        .collect();
+    if implicated.is_empty() {
+        return false;
+    }
+    let Ok(remotes) = repo.remotes() else {
+        return false;
+    };
+    let mut stale = Vec::new();
+    for name in remotes.iter().flatten() {
+        let Ok(remote) = repo.find_remote(name) else {
+            continue;
+        };
+        let specs: Vec<git2::Refspec> = remote
+            .refspecs()
+            .filter(|s| matches!(s.direction(), git2::Direction::Fetch))
+            // Also skips negative (`^…`) refspecs.
+            .filter(|s| s.src().is_some_and(|src| src.starts_with("refs/")))
+            .collect();
+        if !implicated.iter().any(|r| specs.iter().any(|s| s.dst_matches(r))) {
+            continue;
+        }
+        match stale_tracking_refs(path, name, &specs, &tracking) {
+            Some(refs) => stale.extend(refs),
+            None => return false,
+        }
+    }
+    delete_refs_case_safely(path, &stale)
+}
+
+/// Remote-tracking refs as git lists them, excluding symbolic refs such as
+/// `refs/remotes/origin/HEAD`.
+fn remote_tracking_refs(path: &Path) -> Vec<String> {
+    let output = git_cmd()
+        .arg("-C")
+        .arg(path)
+        .args(["for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes/"])
+        .output();
+    match output {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(_, symref)| symref.is_empty())
+            .map(|(name, _)| name.to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Groups of names that differ only in letter case (groups of two or more).
+fn case_variant_groups(names: &[String]) -> Vec<Vec<&str>> {
+    let mut groups: HashMap<String, Vec<&str>> = HashMap::new();
+    for name in names {
+        groups.entry(name.to_lowercase()).or_default().push(name);
+    }
+    groups.into_values().filter(|g| g.len() > 1).collect()
+}
+
+/// The refs among `tracking` that `remote`'s fetch refspecs map to a ref the
+/// remote no longer has — what `git fetch --prune` would delete. `None` when the
+/// remote can't be listed (offline, authentication).
+fn stale_tracking_refs(
+    path: &Path,
+    remote: &str,
+    specs: &[git2::Refspec],
+    tracking: &[String],
+) -> Option<Vec<String>> {
+    let output = git_cmd()
+        .arg("-C")
+        .arg(path)
+        .args(["ls-remote", "--refs", remote])
+        .args(specs.iter().filter_map(|s| s.src()))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let advertised: HashSet<&str> = listing
+        .lines()
+        .filter_map(|line| line.split('\t').nth(1))
+        .collect();
+    let is_stale = |name: &str| {
+        let mut matching = specs.iter().filter(|s| s.dst_matches(name)).peekable();
+        matching.peek().is_some()
+            && matching.all(|s| {
+                s.rtransform(name)
+                    .ok()
+                    .and_then(|src| src.as_str().map(|src| !advertised.contains(src)))
+                    .unwrap_or(false)
+            })
+    };
+    Some(tracking.iter().filter(|name| is_stale(name)).cloned().collect())
+}
+
+/// Delete `refs` with `git update-ref`, never two case variants of one name in
+/// the same transaction (see `prune_case_variant_refs`). Returns whether any
+/// were deleted.
+fn delete_refs_case_safely(path: &Path, refs: &[String]) -> bool {
+    use std::io::Write;
+    let mut deleted = false;
+    for round in case_safe_rounds(refs) {
+        let input: String = round.iter().map(|r| format!("delete {r}\n")).collect();
+        let ok = git_cmd()
+            .arg("-C")
+            .arg(path)
+            .args(["update-ref", "--no-deref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .and_then(|mut child| {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(input.as_bytes())?;
+                }
+                child.wait()
+            })
+            .is_ok_and(|status| status.success());
+        if !ok {
+            break;
+        }
+        deleted = true;
+    }
+    deleted
+}
+
+/// Split `names` into rounds that never hold two names differing only in case.
+fn case_safe_rounds(names: &[String]) -> Vec<Vec<&str>> {
+    let mut rounds: Vec<Vec<&str>> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for name in names {
+        let n = seen.entry(name.to_lowercase()).or_insert(0);
+        if rounds.len() <= *n {
+            rounds.push(Vec::new());
+        }
+        rounds[*n].push(name);
+        *n += 1;
+    }
+    rounds
+}
+
+fn is_remote_ref_lock_contention(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("refs/remotes/")
+        && (error.contains("cannot lock ref")
+            || error.contains("could not lock ref")
+            || (error.contains("unable to create")
+                && error.contains(".lock")
+                && error.contains("file exists")))
+}
+
 /// Fetch the current branch's remote. Prunes remote-tracking branches that were
 /// deleted on the server (like GitHub Desktop) so branch lists don't keep
 /// offering branches that no longer exist. Local branches are never touched.
 pub fn fetch(path: &Path) -> AppResult<()> {
-    run_git(path, &["fetch", "--prune"])
+    run_fetching(path, &["fetch", "--prune"])
 }
 
 /// Fetch the current branch's remote, pruning stale remote-tracking branches.
 pub fn fetch_prune(path: &Path) -> AppResult<()> {
-    run_git(path, &["fetch", "--prune"])
+    run_fetching(path, &["fetch", "--prune"])
 }
 
 /// Fetch every configured remote (pruning deleted branches, see `fetch`).
 pub fn fetch_all(path: &Path) -> AppResult<()> {
-    run_git(path, &["fetch", "--all", "--prune"])
+    run_fetching(path, &["fetch", "--all", "--prune"])
 }
 
 /// Push the current branch to its upstream. When the branch has no upstream
@@ -385,45 +618,61 @@ pub fn push(path: &Path) -> AppResult<()> {
 /// true replays local commits on top instead (`git pull --rebase`), which can
 /// leave a rebase in progress on conflicts (handled by the conflict resolver).
 pub fn pull(path: &Path, rebase: bool) -> AppResult<()> {
-    let mut cmd = git_cmd();
+    let was_in_progress = merge_or_rebase_in_progress(path);
     // `--prune` is passed through to the fetch step so deleted remote branches
     // drop out of branch lists here too (see `fetch`).
-    cmd.arg("-C").arg(path).args(["pull", "--prune"]);
-    if rebase {
-        cmd.arg("--rebase");
-    } else {
-        cmd.arg("--ff-only");
-    }
-    let output = cmd.output()?;
-    if !output.status.success() {
-        let out = String::from_utf8_lossy(&output.stdout);
-        let err = String::from_utf8_lossy(&output.stderr);
-        if rebase && (out.contains("CONFLICT") || err.contains("CONFLICT") || out.contains("could not apply")) {
-            // Left in-progress on purpose — the caller refreshes ConflictInfo.
-            return Ok(());
-        }
-        let err = err.trim().to_string();
-        let msg = if err.contains("not possible to fast-forward") || err.contains("diverging") {
-            "Local and remote have diverged. Pull is fast-forward only — commit or stash, then merge/rebase manually.".to_string()
-        } else if err.is_empty() {
-            "Pull failed.".to_string()
-        } else {
-            err
-        };
-        return Err(AppError::msg(msg));
-    }
-    Ok(())
+    let strategy = if rebase { "--rebase" } else { "--ff-only" };
+    let output = run_fetching_git(path, &["pull", "--prune", strategy])?;
+    pull_result(path, &output, was_in_progress)
 }
 
 /// Pull from an explicit `remote`/`branch` instead of the tracked upstream
-/// (`git pull <remote> <branch>`).
+/// (`git pull <remote> <branch>`). Merges or rebases per the user's git config;
+/// conflicts are left in progress for the resolver, as with `pull`.
 pub fn pull_from(path: &Path, remote: &str, branch: &str) -> AppResult<()> {
     let remote = remote.trim();
     let branch = branch.trim();
     if remote.is_empty() || branch.is_empty() {
         return Err(AppError::msg("Enter a remote and a branch."));
     }
-    run_git(path, &["pull", remote, branch])
+    let was_in_progress = merge_or_rebase_in_progress(path);
+    let output = run_fetching_git(path, &["pull", remote, branch])?;
+    pull_result(path, &output, was_in_progress)
+}
+
+/// Map a finished `git pull` to a result. A pull that stopped on conflicts left
+/// its merge/rebase in progress on purpose — not an error: the caller refreshes
+/// ConflictInfo and the UI opens the conflict resolver.
+fn pull_result(path: &Path, output: &std::process::Output, was_in_progress: bool) -> AppResult<()> {
+    if output.status.success() || (!was_in_progress && merge_or_rebase_in_progress(path)) {
+        return Ok(());
+    }
+    Err(AppError::msg(pull_error_message(
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )))
+}
+
+/// User-facing message for a failed pull.
+fn pull_error_message(stdout: &str, stderr: &str) -> String {
+    let err = stderr.trim();
+    // git prints "Not possible to fast-forward", "Diverging branches can't be
+    // fast-forwarded" or "… reconcile divergent branches", so match ignoring case.
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("not possible to fast-forward")
+        || lower.contains("diverging branches")
+        || lower.contains("divergent branches")
+    {
+        "Local and remote have diverged, so this pull can't fast-forward. Use Pull (Rebase), \
+         or merge the remote branch, then try again."
+            .to_string()
+    } else if !err.is_empty() {
+        err.to_string()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim().to_string()
+    } else {
+        "Pull failed.".to_string()
+    }
 }
 
 /// Push the current branch to an explicit `remote`/`branch` (`git push <remote>
@@ -2416,3 +2665,200 @@ pub fn action_log() -> Vec<GitLogEntry> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A temp directory, removed on drop.
+    struct Sandbox(PathBuf);
+
+    impl Sandbox {
+        fn new(name: &str) -> Self {
+            isolate_git_config();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("dgc-{name}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Sandbox(dir)
+        }
+
+        fn join(&self, rel: &str) -> PathBuf {
+            self.0.join(rel)
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Keep the developer's own git config (signing, hooks, `pull.rebase`,
+    /// `safe.bareRepository`, …) out of the tests.
+    fn isolate_git_config() {
+        static ONCE: OnceLock<()> = OnceLock::new();
+        ONCE.get_or_init(|| {
+            let global = std::env::temp_dir().join(format!("dgc-test-gitconfig-{}", std::process::id()));
+            std::fs::write(
+                &global,
+                "[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n",
+            )
+            .unwrap();
+            std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        });
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = git_cmd().arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Replace a bare repository's branches with `branches`, all at `oid`.
+    /// Writing packed-refs directly lets names that differ only in case coexist,
+    /// even on a case-insensitive file system (as they do on Azure DevOps).
+    fn set_branches(bare: &Path, oid: &str, branches: &[&str]) {
+        let mut names: Vec<String> = branches.iter().map(|b| format!("refs/heads/{b}")).collect();
+        names.sort();
+        let body: String = names.iter().map(|n| format!("{oid} {n}\n")).collect();
+        std::fs::write(
+            bare.join("packed-refs"),
+            format!("# pack-refs with: peeled fully-peeled sorted \n{body}"),
+        )
+        .unwrap();
+        let heads = bare.join("refs").join("heads");
+        let _ = std::fs::remove_dir_all(&heads);
+        std::fs::create_dir_all(&heads).unwrap();
+    }
+
+    fn commit_file(repo: &Path, contents: &str, message: &str) {
+        std::fs::write(repo.join("file.txt"), contents).unwrap();
+        git(repo, &["add", "file.txt"]);
+        git(repo, &["commit", "-q", "-m", message]);
+    }
+
+    #[test]
+    fn recognizes_git_ref_lock_collisions() {
+        assert!(is_remote_ref_lock_contention(
+            "error: cannot lock ref 'refs/remotes/origin/main': File exists"
+        ));
+        assert!(is_remote_ref_lock_contention(
+            "error: could not lock ref 'refs/remotes/origin/main': File exists"
+        ));
+        assert!(is_remote_ref_lock_contention(
+            "fatal: Unable to create 'repo/.git/refs/remotes/origin/main.lock': File exists."
+        ));
+        assert!(is_remote_ref_lock_contention(
+            "error: could not delete references: cannot lock ref 'refs/remotes/origin/users/bipul/contract-svc-infra': Unable to create 'repo/.git/refs/remotes/origin/users/bipul/contract-svc-infra.lock': File exists."
+        ));
+        assert!(!is_remote_ref_lock_contention(
+            "fatal: Authentication failed for remote"
+        ));
+        assert!(!is_remote_ref_lock_contention(
+            "error: cannot lock ref 'refs/heads/main': File exists"
+        ));
+    }
+
+    #[test]
+    fn explains_diverged_pulls_whatever_git_capitalizes() {
+        for stderr in [
+            "fatal: Not possible to fast-forward, aborting.",
+            "hint: Diverging branches can't be fast-forwarded, you need to either:",
+            "fatal: Need to specify how to reconcile divergent branches.",
+        ] {
+            assert!(pull_error_message("", stderr).contains("diverged"), "{stderr}");
+        }
+        assert_eq!(
+            pull_error_message("", "fatal: Authentication failed\n"),
+            "fatal: Authentication failed"
+        );
+        assert_eq!(pull_error_message("", ""), "Pull failed.");
+    }
+
+    #[test]
+    fn never_deletes_two_case_variants_in_one_round() {
+        let names = ["o/Users/a/x", "o/gone", "o/users/a/x", "o/USERS/a/x", "o/main"].map(String::from);
+        assert_eq!(
+            case_safe_rounds(&names),
+            vec![vec!["o/Users/a/x", "o/gone", "o/main"], vec!["o/users/a/x"], vec!["o/USERS/a/x"]]
+        );
+        let groups = case_variant_groups(&names);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 3);
+    }
+
+    #[test]
+    fn pull_recovers_when_prune_hits_refs_differing_only_in_case() {
+        let sb = Sandbox::new("case-prune");
+        let (remote, seed, local) = (sb.join("remote.git"), sb.join("seed"), sb.join("local"));
+        let remote_url = remote.to_string_lossy().to_string();
+        git(&sb.0, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(&sb.0, &["init", "-q", "-b", "main", "seed"]);
+        git(&seed, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&seed, &["push", "-q", &remote_url, "main"]);
+        let first = git(&seed, &["rev-parse", "HEAD"]);
+        set_branches(
+            &remote,
+            &first,
+            &["main", "Users/a/x", "users/a/x", "Users/b/live", "users/b/live", "gone"],
+        );
+        git(&sb.0, &["clone", "-q", "remote.git", "local"]);
+
+        // On the server: both case variants of `a/x` and `gone` are deleted, the
+        // live pair stays, and `main` gets a commit to fast-forward to.
+        set_branches(&remote, &first, &["main", "Users/b/live", "users/b/live"]);
+        git(&seed, &["commit", "-q", "--allow-empty", "-m", "second"]);
+        git(&seed, &["push", "-q", &remote_url, "main"]);
+
+        pull(&local, false).expect("pull should recover from the case-variant prune collision");
+
+        assert_eq!(git(&local, &["rev-parse", "HEAD"]), git(&seed, &["rev-parse", "HEAD"]));
+        let refs = git(&local, &["for-each-ref", "--format=%(refname)", "refs/remotes/origin/"]);
+        let refs: Vec<&str> = refs.lines().collect();
+        for kept in ["main", "Users/b/live", "users/b/live"] {
+            let name = format!("refs/remotes/origin/{kept}");
+            assert!(refs.contains(&name.as_str()), "{kept} was pruned: {refs:?}");
+        }
+        for gone in ["Users/a/x", "users/a/x", "gone"] {
+            let name = format!("refs/remotes/origin/{gone}");
+            assert!(!refs.contains(&name.as_str()), "{gone} was kept: {refs:?}");
+        }
+    }
+
+    #[test]
+    fn conflicted_pulls_are_left_in_progress_for_the_resolver() {
+        let sb = Sandbox::new("pull-conflict");
+        let (seed, local) = (sb.join("seed"), sb.join("local"));
+        let remote_url = sb.join("remote.git").to_string_lossy().to_string();
+        git(&sb.0, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(&sb.0, &["init", "-q", "-b", "main", "seed"]);
+        commit_file(&seed, "base\n", "base");
+        git(&seed, &["push", "-q", &remote_url, "main"]);
+        git(&sb.0, &["clone", "-q", "remote.git", "local"]);
+        commit_file(&seed, "theirs\n", "theirs");
+        git(&seed, &["push", "-q", &remote_url, "main"]);
+        commit_file(&local, "ours\n", "ours");
+
+        let err = pull(&local, false).unwrap_err().to_string();
+        assert!(err.contains("diverged"), "{err}");
+        assert!(!merge_or_rebase_in_progress(&local));
+
+        pull(&local, true).expect("a rebase that stops on conflicts is not an error");
+        assert!(merge_or_rebase_in_progress(&local));
+        git(&local, &["rebase", "--abort"]);
+
+        git(&local, &["config", "pull.rebase", "false"]);
+        pull_from(&local, "origin", "main").expect("a merge that stops on conflicts is not an error");
+        assert!(merge_or_rebase_in_progress(&local));
+
+        // An operation that was already in progress is a real error.
+        assert!(pull(&local, false).is_err());
+    }
+}

@@ -507,15 +507,16 @@ where
 {
     let st = state.inner().clone();
     let log_id = id.clone();
-    let result = tauri::async_runtime::spawn_blocking(
-        move || -> AppResult<(ChangeSet, Vec<Repo>)> {
+    let (changes, repos) = tauri::async_runtime::spawn_blocking(
+        move || -> (AppResult<ChangeSet>, AppResult<Vec<Repo>>) {
             let p = Path::new(&id);
             let changes = git::with_repo_lock(p, || -> AppResult<ChangeSet> {
                 op(p)?;
                 git::working_changes(p)
-            })?;
-            let repos = collect_repos(&st)?;
-            Ok((changes, repos))
+            });
+            // Refresh even when `op` failed: a failed pull/fetch may still have
+            // updated remote-tracking refs, and so ahead/behind counts.
+            (changes, collect_repos(&st))
         },
     )
     .await
@@ -524,12 +525,13 @@ where
     git::record_action(
         Path::new(&log_id),
         label,
-        &result.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+        &changes.as_ref().map(|_| ()).map_err(|e| e.to_string()),
     );
 
-    let (changes, repos) = result?;
-    let _ = app.emit("repos_updated", &repos);
-    Ok(changes)
+    if let Ok(repos) = repos {
+        let _ = app.emit("repos_updated", &repos);
+    }
+    changes
 }
 
 /// Commit the selected files with a summary + optional description, then return
