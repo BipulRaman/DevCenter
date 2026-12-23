@@ -50,6 +50,24 @@ macOS release builds are ad-hoc signed (`bundle.macOS.signingIdentity = "-"`) so
 unsigned Apple Silicon downloads aren't flagged as "damaged"; replace this with a
 real Apple Developer identity to notarize.
 
+## Microsoft Store (Windows)
+
+Windows flags the `.exe` installer as unrecognized because it has no Authenticode
+signature; the updater `.sig` files don't affect that. The Store package avoids the
+warning because Microsoft signs it.
+
+Each run of the release workflow also builds an MSIX. To publish it, download the
+`microsoft-store-msix` artifact from the run and upload it to a new submission in
+[Partner Center](https://partner.microsoft.com/en-us/dashboard/products/9MXJMFHSXQ81/overview).
+The Store then updates existing installs, so the in-app updater is off in that build.
+
+To build the package locally (needs the Windows SDK):
+
+```powershell
+cd app; cargo tauri build --no-bundle; cd ..
+./scripts/build-msix.ps1 -Version 1.2.3
+```
+
 ## Auto-update
 
 Release builds auto-update via the Tauri updater plugin. Installers are signed

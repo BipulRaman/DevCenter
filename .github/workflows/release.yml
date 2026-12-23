@@ -177,6 +177,29 @@ jobs:
           # --config paths resolve against projectPath (app).
           args: ${{ matrix.args }}
 
+      # Microsoft Store package. Rebuilt without updater.conf.json so no updater
+      # key is embedded: the Store delivers updates itself. It is unsigned until
+      # the Store signs it, so it's a workflow artifact, not a release download.
+      - name: Build Microsoft Store package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          Push-Location app
+          bunx @tauri-apps/cli@2 build --no-bundle
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          ./scripts/build-msix.ps1 -Version ($env:TAG -replace '^v', '')
+
+      - name: Upload Microsoft Store package
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: microsoft-store-msix
+          path: app/src-tauri/target/release/*.msix
+          if-no-files-found: error
+
   # After every OS build finishes, assemble ONE latest.json from all the
   # uploaded *.sig signatures and publish it. Doing this in a single job (rather
   # than per-leg) means the parallel builds can never race and drop a platform

@@ -32,7 +32,7 @@ export async function checkForUpdates({ reportCurrent = false, reportErrors = fa
     } else if (reportCurrent && status === "not_configured") {
       await modal.alert({
         title: "Updates unavailable",
-        message: "In-app updates aren't available for this build. Download the latest release from GitHub.",
+        message: "In-app updates aren't available for this build. If you installed from the Microsoft Store, Windows updates the app for you. Otherwise, download the latest release from GitHub.",
       });
     }
   } catch (error) {
