@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy policy — DevGitCenter</title>
+    <meta name="description" content="What data DevGitCenter handles, where it is stored and which services it contacts." />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <style>
+      :root { color-scheme: light dark; --fg: #0b0d12; --muted: #4a5260; --bg: #fff; --accent: #4f46e5; }
+      @media (prefers-color-scheme: dark) { :root { --fg: #f0f2f8; --muted: #98a1b3; --bg: #090b10; --accent: #818cf8; } }
+      body { max-width: 720px; margin: 0 auto; padding: 48px 24px; background: var(--bg); color: var(--fg);
+        font: 16px/1.65 Inter, system-ui, "Segoe UI", sans-serif; }
+      h1 { margin-bottom: 0; } h2 { margin-top: 2em; font-size: 1.2em; }
+      a { color: var(--accent); } .muted { color: var(--muted); }
+    </style>
+  </head>
+  <body>
+    <p><a href="./">DevGitCenter</a></p>
+    <h1>Privacy policy</h1>
+    <p class="muted">Last updated: 23 December 2026</p>
+
+    <p>
+      DevGitCenter runs on your computer. It has no telemetry, analytics or
+      advertising, and its developer does not receive your data.
+    </p>
+
+    <h2>What is stored on your computer</h2>
+    <ul>
+      <li>Repository paths, tags, app configurations (including environment
+        variables you enter) and account details such as provider, organization
+        and username. These are kept in a local database in your user profile.</li>
+      <li>Access tokens you add for GitHub or Azure DevOps. These are kept in your
+        operating system's credential store, not in the database. If you choose Git
+        sign-in instead, the app asks Git's own credential helper for the token.</li>
+      <li>Git identities you save. These are written to your Git configuration.</li>
+    </ul>
+
+    <h2>Which services the app contacts</h2>
+    <ul>
+      <li><strong>GitHub and Azure DevOps</strong>, using the accounts you add, to
+        list and review pull requests and to send the comments, reviews and
+        changes you make.</li>
+      <li><strong>Your Git remotes</strong>, when Git clones, fetches, pulls or pushes.</li>
+      <li><strong>GitHub Releases</strong>, to check for and download updates.
+        The Microsoft Store version does not do this; Windows updates it.</li>
+      <li><strong>unpkg.com</strong>, to load the Swagger UI viewer, only when you
+        open an API mock served by the app.</li>
+    </ul>
+    <p>
+      Those services receive your IP address and the content of each request, and
+      handle them under their own privacy policies. Local apps and commands you
+      run through DevGitCenter may contact other services of their own.
+    </p>
+
+    <h2>Removing your data</h2>
+    <p>
+      Removing an account in the app deletes its saved token. Remove your accounts
+      before uninstalling, because uninstalling may leave the credential store
+      entries and the local database behind. On Windows the database is in
+      <code>%APPDATA%\in.bipul.devcenter</code>. You can revoke tokens at any time
+      in your GitHub or Azure DevOps settings.
+    </p>
+
+    <h2>Contact</h2>
+    <p>
+      Questions or requests: open an issue on
+      <a href="https://github.com/BipulRaman/DevCenter/issues">GitHub</a>.
+      Changes to this policy are published on this page.
+    </p>
+  </body>
+</html>
