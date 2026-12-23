@@ -19,7 +19,7 @@ one window.
 
 CI builds and releases native bundles for:
 
-- **Windows** — `.exe` (NSIS) installer
+- **Windows** — `.exe` (NSIS) installer, plus an MSIX for the Microsoft Store
 - **macOS** — `.dmg` for both Apple Silicon (`aarch64`) and Intel (`x86_64`)
 - **Linux** — `.AppImage` and `.deb`
 

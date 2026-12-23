@@ -251,7 +251,8 @@ There are **two distinct auth surfaces**, and the guiding principle is to **reus
 **One token, both surfaces:** a GitHub/ADO PAT authenticates **both** git HTTPS transport **and** the REST API, so a single stored token per host covers fetch *and* PRs.
 
 **Storage & flow**
-- Tokens live in the **OS keychain** via `keyring` (Windows Credential Manager / macOS Keychain / Linux Secret Service), keyed by host/org (e.g. `github.com`, `dev.azure.com/myorg`).
+- Tokens live in the **OS keychain** via `keyring` (Windows Credential Manager / macOS Keychain / Linux Secret Service), keyed by host/org (e.g. `github.com`, `dev.azure.com/myorg`), under the bundle identifier `in.bipul.devgitcenter` as the service name.
+- The data folder is named after the same identifier (`%APPDATA%\in.bipul.devgitcenter` on Windows). Data and tokens saved under the earlier identifiers in `LEGACY_APP_IDENTIFIERS` are moved over automatically. If the identifier changes again, add the old one to that list.
 - `set_token(host, token)` stores; `test_connection(host)` validates; `auth_status()` reports which hosts are configured. Tokens are **never** written to SQLite or logs and are **redacted** in traces.
 - The Settings page lets the user paste a PAT per host and "Test connection". On a `401/403`, the backend emits `auth_required` so the UI can prompt for (re)entry.
 
@@ -448,12 +449,12 @@ Configured under `bundle` in `tauri.conf.json`.
 
 | OS | Artifacts | Notes |
 |---|---|---|
-| **Windows** | **NSIS** `.exe` (per‑user, updater‑friendly) + optional **MSI** (WiX, for enterprise/GPO) | Requires **WebView2** (Tauri can bootstrap/offline‑embed it). |
+| **Windows** | **NSIS** `.exe` (per‑user, updater‑friendly) + **MSIX** for the Microsoft Store | Requires **WebView2** (the NSIS installer can bootstrap it). |
 | **macOS** | `.dmg` + `.app` | **Codesign + notarize** (Developer ID) to avoid Gatekeeper blocks. |
 | **Linux** | `.AppImage`, `.deb`, `.rpm` | AppImage is the simplest self‑contained updater target. |
 
 ### Code signing (required for a trustworthy installer)
-- **Windows:** Authenticode certificate (ideally **EV/OV**) to satisfy SmartScreen; sign installer **and** the updater artifacts.
+- **Windows:** ship the MSIX through the **Microsoft Store**, which signs it, so there is no SmartScreen warning. The NSIS `.exe` has no Authenticode signature and still triggers one; an OV/EV certificate would only build reputation over time.
 - **macOS:** Developer ID Application + Installer certs; notarize via `notarytool`.
 - Secrets (certs, keychain passwords, signing keys) are injected from CI secrets — never committed.
 

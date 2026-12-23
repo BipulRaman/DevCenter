@@ -94,13 +94,15 @@ pub(crate) fn app_identifier() -> &'static str {
     APP_IDENTIFIER
         .get()
         .map(String::as_str)
-        .unwrap_or("in.bipul.devcenter")
+        .unwrap_or("in.bipul.devgitcenter")
 }
 
-/// Previous bundle identifier, kept so we can migrate a user's data one time
-/// after the identifier changed (see `migrate_legacy_data_dir`). This is a fixed
-/// historical value — it is NOT in the current config, so it stays a literal.
-const LEGACY_APP_IDENTIFIER: &str = "com.devcenter.desktop";
+/// Previous bundle identifiers, newest first, kept so a user's data folder and
+/// saved tokens can be migrated after the identifier changed (see
+/// `migrate_legacy_data_dir` and `secrets`). These are fixed historical values —
+/// they are NOT in the current config, so they stay literals.
+pub(crate) const LEGACY_APP_IDENTIFIERS: [&str; 2] =
+    ["in.bipul.devcenter", "com.devcenter.desktop"];
 
 /// Internal database filename. Deliberately stable and independent of the brand
 /// so renaming the app never orphans a user's existing data.
@@ -152,21 +154,38 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result
 }
 
 /// One-time migration: after the bundle identifier changed, the per-user data
-/// folder name changed too. If the old folder (`<base>/com.devcenter.desktop`)
-/// still exists and the new one has no database yet, copy the old data across
-/// and then delete the old folder so the app keeps the user's repos/settings.
-fn migrate_legacy_data_dir(new_dir: &std::path::Path) {
-    let legacy_dir = platform_data_base().join(LEGACY_APP_IDENTIFIER);
-
-    // Nothing to do if there is no legacy folder, or if we already migrated
-    // (the new folder already holds a database).
-    if !legacy_dir.is_dir() || new_dir.join(DB_FILENAME).exists() {
+/// folder name changed too. If the new folder has no database yet, copy the data
+/// from the most recent old folder (`<base>/<legacy identifier>`) that has one,
+/// then delete that old folder so the app keeps the user's repos/settings.
+fn migrate_legacy_data_dir(base: &std::path::Path, new_dir: &std::path::Path) {
+    if new_dir.join(DB_FILENAME).exists() {
         return;
     }
+    let Some(legacy_dir) = LEGACY_APP_IDENTIFIERS
+        .iter()
+        .map(|id| base.join(id))
+        .find(|dir| dir.join(DB_FILENAME).exists())
+    else {
+        return;
+    };
 
     if copy_dir_all(&legacy_dir, new_dir).is_ok() {
         // Only remove the old folder once the copy succeeded.
         let _ = std::fs::remove_dir_all(&legacy_dir);
+    }
+}
+
+/// WebView2 keeps UI preferences (theme, filters, layout) in the local app-data
+/// folder, which is also named after the identifier. Must run before the webview
+/// starts; the rename fails harmlessly if the new folder already exists.
+#[cfg(target_os = "windows")]
+fn migrate_legacy_webview_dir() {
+    let Some(base) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut legacy_dirs = LEGACY_APP_IDENTIFIERS.iter().map(|id| base.join(id));
+    if let Some(old) = legacy_dirs.find(|dir| dir.is_dir()) {
+        let _ = std::fs::rename(old, base.join(app_identifier()));
     }
 }
 
@@ -185,7 +204,9 @@ pub fn run() {
     // a cold first launch). Managing on the builder eliminates the race.
     let dir = resolve_app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    migrate_legacy_data_dir(&dir);
+    migrate_legacy_data_dir(&platform_data_base(), &dir);
+    #[cfg(target_os = "windows")]
+    migrate_legacy_webview_dir();
     let conn = store::open(&dir.join(DB_FILENAME)).expect("failed to open the app database");
     let app_state = AppState::new(conn);
 
@@ -328,3 +349,32 @@ pub fn run() {
         });
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_db(base: &std::path::Path, id: &str, content: &str) {
+        std::fs::create_dir_all(base.join(id)).unwrap();
+        std::fs::write(base.join(id).join(DB_FILENAME), content).unwrap();
+    }
+
+    #[test]
+    fn migrates_newest_legacy_data_once_and_never_overwrites() {
+        let base = std::env::temp_dir().join(format!("dgc-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let new_dir = base.join("in.bipul.devgitcenter");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        write_db(&base, "com.devcenter.desktop", "oldest");
+        write_db(&base, "in.bipul.devcenter", "newest");
+
+        migrate_legacy_data_dir(&base, &new_dir);
+        let db = new_dir.join(DB_FILENAME);
+        assert_eq!(std::fs::read_to_string(&db).unwrap(), "newest");
+        assert!(!base.join("in.bipul.devcenter").exists());
+
+        migrate_legacy_data_dir(&base, &new_dir);
+        assert_eq!(std::fs::read_to_string(&db).unwrap(), "newest");
+        assert!(base.join("com.devcenter.desktop").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

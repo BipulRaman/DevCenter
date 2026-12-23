@@ -144,6 +144,10 @@ Either way the workflow builds every OS in a matrix and attaches:
 - a `.sig` file next to each updater bundle — the update signature
 - `latest.json` — one manifest with a per-platform entry that the in-app updater fetches
 
+The run also builds an unsigned MSIX for the Microsoft Store as the
+`microsoft-store-msix` workflow artifact. It has no updater key, because the Store
+updates it. See [Microsoft Store](../README.md#microsoft-store-windows) in the README.
+
 ---
 
 ## Verifying the update flow
